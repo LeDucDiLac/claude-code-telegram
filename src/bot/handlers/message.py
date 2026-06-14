@@ -223,6 +223,20 @@ def _format_error_message(error: Exception | str) -> str:
             "• Shorter prompts may succeed more easily"
         )
 
+    if (
+        "socket connection was closed" in error_lower
+        or "closed unexpectedly" in error_lower
+        or "socket hang up" in error_lower
+        or "econnreset" in error_lower
+    ):
+        return (
+            "🌐 <b>Connection Dropped</b>\n\n"
+            "The connection to Claude was closed mid-request. This is usually "
+            "a transient network blip.\n\n"
+            "<b>What you can do:</b>\n"
+            "• Just send your request again — it should reconnect"
+        )
+
     if "invalid api key" in error_lower or "authentication_error" in error_lower:
         return (
             "🔑 <b>API Authentication Error</b>\n\n"
