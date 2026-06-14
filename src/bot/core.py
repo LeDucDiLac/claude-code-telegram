@@ -50,6 +50,11 @@ class ClaudeCodeBot:
         builder = Application.builder()
         builder.token(self.settings.telegram_token_str)
 
+        # Process updates concurrently so commands like /stop can run while a
+        # long Claude turn is in flight (default sequential processing would
+        # queue /stop behind the running turn).
+        builder.concurrent_updates(True)
+
         # Configure connection settings
         builder.connect_timeout(30)
         builder.read_timeout(30)

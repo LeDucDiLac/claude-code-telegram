@@ -134,6 +134,10 @@ class ClaudeSDKManager:
         """Initialize SDK manager with configuration."""
         self.config = config
 
+        # Live SDK clients keyed by user_id, so an in-flight turn can be
+        # interrupted (e.g. via /stop) while it is running.
+        self._active_clients: Dict[int, ClaudeSDKClient] = {}
+
         # Try to find and update PATH for Claude CLI
         if not update_path_for_claude(config.claude_cli_path):
             logger.warning(
@@ -156,6 +160,7 @@ class ClaudeSDKManager:
         session_id: Optional[str] = None,
         continue_session: bool = False,
         stream_callback: Optional[Callable[[StreamUpdate], None]] = None,
+        user_id: Optional[int] = None,
     ) -> ClaudeResponse:
         """Execute Claude Code command via SDK."""
         start_time = asyncio.get_event_loop().time()
@@ -171,7 +176,7 @@ class ClaudeSDKManager:
             # Build Claude Agent options
             cli_path = find_claude_cli(self.config.claude_cli_path)
             options = ClaudeAgentOptions(
-                max_turns=self.config.claude_max_turns,
+                max_turns=self.config.claude_max_turns or None,
                 cwd=str(working_directory),
                 allowed_tools=self.config.claude_allowed_tools,
                 disallowed_tools=self.config.claude_disallowed_tools,
@@ -208,42 +213,49 @@ class ClaudeSDKManager:
 
             async def _run_client() -> None:
                 async with ClaudeSDKClient(options) as client:
-                    await client.query(prompt)
+                    # Register the live client so /stop can interrupt this turn.
+                    if user_id is not None:
+                        self._active_clients[user_id] = client
+                    try:
+                        await client.query(prompt)
 
-                    # Iterate over raw messages and parse them ourselves
-                    # so that MessageParseError (e.g. from rate_limit_event)
-                    # doesn't kill the underlying async generator. When
-                    # parse_message raises inside the SDK's receive_messages()
-                    # generator, Python terminates that generator permanently,
-                    # causing us to lose all subsequent messages including
-                    # the ResultMessage.
-                    async for raw_data in client._query.receive_messages():
-                        try:
-                            message = parse_message(raw_data)
-                        except MessageParseError as e:
-                            logger.debug(
-                                "Skipping unparseable message",
-                                error=str(e),
-                            )
-                            continue
-
-                        messages.append(message)
-
-                        if isinstance(message, ResultMessage):
-                            break
-
-                        # Handle streaming callback
-                        if stream_callback:
+                        # Iterate over raw messages and parse them ourselves
+                        # so that MessageParseError (e.g. from rate_limit_event)
+                        # doesn't kill the underlying async generator. When
+                        # parse_message raises inside the SDK's receive_messages()
+                        # generator, Python terminates that generator permanently,
+                        # causing us to lose all subsequent messages including
+                        # the ResultMessage.
+                        async for raw_data in client._query.receive_messages():
                             try:
-                                await self._handle_stream_message(
-                                    message, stream_callback
+                                message = parse_message(raw_data)
+                            except MessageParseError as e:
+                                logger.debug(
+                                    "Skipping unparseable message",
+                                    error=str(e),
                                 )
-                            except Exception as callback_error:
-                                logger.warning(
-                                    "Stream callback failed",
-                                    error=str(callback_error),
-                                    error_type=type(callback_error).__name__,
-                                )
+                                continue
+
+                            messages.append(message)
+
+                            if isinstance(message, ResultMessage):
+                                break
+
+                            # Handle streaming callback
+                            if stream_callback:
+                                try:
+                                    await self._handle_stream_message(
+                                        message, stream_callback
+                                    )
+                                except Exception as callback_error:
+                                    logger.warning(
+                                        "Stream callback failed",
+                                        error=str(callback_error),
+                                        error_type=type(callback_error).__name__,
+                                    )
+                    finally:
+                        if user_id is not None:
+                            self._active_clients.pop(user_id, None)
 
             # Execute with timeout
             await asyncio.wait_for(
@@ -256,11 +268,15 @@ class ClaudeSDKManager:
             tools_used: List[Dict[str, Any]] = []
             claude_session_id = None
             result_content = None
+            result_is_error = False
+            result_subtype = None
             for message in messages:
                 if isinstance(message, ResultMessage):
                     cost = getattr(message, "total_cost_usd", 0.0) or 0.0
                     claude_session_id = getattr(message, "session_id", None)
                     result_content = getattr(message, "result", None)
+                    result_is_error = getattr(message, "is_error", False)
+                    result_subtype = getattr(message, "subtype", None)
                     tools_used = self._extract_tools_from_messages(messages)
                     break
 
@@ -297,6 +313,24 @@ class ClaudeSDKManager:
                 else self._extract_content_from_messages(messages)
             )
 
+            # Surface an early stop (turn limit, execution error, etc.) instead
+            # of presenting a truncated run as a clean success.
+            if result_is_error or (
+                result_subtype and result_subtype != "success"
+            ):
+                if result_subtype == "error_max_turns":
+                    notice = (
+                        "\n\n⚠️ Stopped at the turn limit before finishing. "
+                        "Reply /continue to pick up where it left off."
+                    )
+                else:
+                    notice = (
+                        "\n\n⚠️ Stopped early before finishing"
+                        + (f" ({result_subtype})" if result_subtype else "")
+                        + ". Reply /continue to pick up where it left off."
+                    )
+                content = (content or "") + notice
+
             return ClaudeResponse(
                 content=content,
                 session_id=final_session_id,
@@ -309,6 +343,8 @@ class ClaudeSDKManager:
                         if isinstance(m, (UserMessage, AssistantMessage))
                     ]
                 ),
+                is_error=result_is_error,
+                error_type=result_subtype,
                 tools_used=tools_used,
             )
 
@@ -509,3 +545,17 @@ class ClaudeSDKManager:
     def get_active_process_count(self) -> int:
         """Get number of active sessions (always 0, per-request clients)."""
         return 0
+
+    async def interrupt_user(self, user_id: int) -> bool:
+        """Interrupt the in-flight turn for a user, if one is running.
+
+        Sends a graceful interrupt control request to the live SDK client so the
+        CLI stops the current turn and emits its ResultMessage (preserving the
+        session). Returns True if a client was found and interrupted.
+        """
+        client = self._active_clients.get(user_id)
+        if client is None:
+            return False
+        await client.interrupt()
+        logger.info("Interrupted in-flight turn", user_id=user_id)
+        return True

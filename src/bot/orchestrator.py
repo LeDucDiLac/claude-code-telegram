@@ -288,6 +288,7 @@ class MessageOrchestrator:
         handlers = [
             ("start", self.agentic_start),
             ("new", self.agentic_new),
+            ("stop", self.agentic_stop),
             ("status", self.agentic_status),
             ("verbose", self.agentic_verbose),
             ("repo", self.agentic_repo),
@@ -385,6 +386,7 @@ class MessageOrchestrator:
             commands = [
                 BotCommand("start", "Start the bot"),
                 BotCommand("new", "Start a fresh session"),
+                BotCommand("stop", "Interrupt the current turn (keeps session)"),
                 BotCommand("status", "Show session status"),
                 BotCommand("verbose", "Set output verbosity (0/1/2)"),
                 BotCommand("repo", "List repos / switch workspace"),
@@ -477,6 +479,28 @@ class MessageOrchestrator:
         context.user_data["force_new_session"] = True
 
         await update.message.reply_text("Session reset. What's next?")
+
+    async def agentic_stop(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        """Interrupt the in-flight Claude turn, keeping session history.
+
+        Mirrors Claude Code's Esc: the current turn stops gracefully and the
+        session is preserved, so the next message resumes where it left off.
+        """
+        user_id = update.effective_user.id
+        claude_integration = context.bot_data.get("claude_integration")
+        interrupted = False
+        if claude_integration:
+            try:
+                interrupted = await claude_integration.interrupt(user_id)
+            except Exception as e:
+                logger.warning("Interrupt failed", error=str(e), user_id=user_id)
+        await update.message.reply_text(
+            "🛑 Stopping current turn — session kept, send your next message."
+            if interrupted
+            else "Nothing running to stop."
+        )
 
     async def agentic_status(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE

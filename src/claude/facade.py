@@ -3,6 +3,7 @@
 Provides simple interface for bot handlers.
 """
 
+import asyncio
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -15,6 +16,26 @@ from .sdk_integration import ClaudeResponse, ClaudeSDKManager, StreamUpdate
 from .session import SessionManager
 
 logger = structlog.get_logger()
+
+
+def _is_transient_connection_error(error: Exception) -> bool:
+    """Detect a transient CLI<->API connection drop worth one auto-retry.
+
+    These originate in the Claude CLI's HTTPS layer (a dropped fetch stream),
+    not in the bot or the request itself, so retrying once usually succeeds.
+    """
+    msg = str(error).lower()
+    return any(
+        marker in msg
+        for marker in (
+            "socket connection was closed",
+            "closed unexpectedly",
+            "connection was closed",
+            "socket hang up",
+            "econnreset",
+            "epipe",
+        )
+    )
 
 
 class ClaudeIntegration:
@@ -148,6 +169,7 @@ class ClaudeIntegration:
                     session_id=claude_session_id,
                     continue_session=should_continue,
                     stream_callback=stream_handler,
+                    user_id=user_id,
                 )
             except Exception as resume_error:
                 # If resume failed (e.g., session expired on Claude's side),
@@ -174,6 +196,31 @@ class ClaudeIntegration:
                         session_id=None,
                         continue_session=False,
                         stream_callback=stream_handler,
+                        user_id=user_id,
+                    )
+                elif _is_transient_connection_error(resume_error):
+                    # Transient CLI<->API connection drop. Retry once. If the
+                    # CLI got far enough to hand us a session_id, resume that
+                    # session so completed work (file edits, bash) isn't redone;
+                    # otherwise retry from scratch.
+                    retry_session_id = session.session_id or None
+                    logger.warning(
+                        "Transient connection drop; retrying once",
+                        error=str(resume_error),
+                        resume_session_id=retry_session_id,
+                    )
+                    await asyncio.sleep(2)
+                    response = await self._execute(
+                        prompt=(
+                            "Please continue where you left off."
+                            if retry_session_id
+                            else prompt
+                        ),
+                        working_directory=working_directory,
+                        session_id=retry_session_id,
+                        continue_session=bool(retry_session_id),
+                        stream_callback=stream_handler,
+                        user_id=user_id,
                     )
                 else:
                     raise
@@ -255,6 +302,7 @@ class ClaudeIntegration:
         session_id: Optional[str] = None,
         continue_session: bool = False,
         stream_callback: Optional[Callable] = None,
+        user_id: Optional[int] = None,
     ) -> ClaudeResponse:
         """Execute command via SDK."""
         return await self.sdk_manager.execute_command(
@@ -263,7 +311,12 @@ class ClaudeIntegration:
             session_id=session_id,
             continue_session=continue_session,
             stream_callback=stream_callback,
+            user_id=user_id,
         )
+
+    async def interrupt(self, user_id: int) -> bool:
+        """Interrupt the user's in-flight Claude turn, keeping the session."""
+        return await self.sdk_manager.interrupt_user(user_id)
 
     async def _find_resumable_session(
         self,
